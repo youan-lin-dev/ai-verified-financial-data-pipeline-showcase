@@ -1,0 +1,1536 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI-Verified Financial Data Pipeline",
+    "description": "An AI-assisted financial data quality pipeline that detects schema drift, auto-recovers field mappings via LLM, and cross-validates data integrity before storage.",
+    "version": "1.1.1"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Health Check",
+        "description": "Return service health status including database connectivity.\n\nReturns:\n    dict with status, demo_mode flag, and database connectivity.",
+        "operationId": "health_check_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Health Check Health Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/crawler-runs": {
+      "post": {
+        "tags": [
+          "Crawler Runs"
+        ],
+        "summary": "Create Crawler Run",
+        "description": "Trigger a data pipeline run.\n\nOrchestrates the full data quality pipeline:\n**fetch \u2192 schema validate \u2192 transform \u2192 cross-validate \u2192 DB write / quarantine**.\n\n### Execution Modes\n\n- **Synchronous** (default): single-symbol pipeline.\n- **Parallel**: multi-symbol async fetch with bounded concurrency.\n  Set `params.execution_mode = \"parallel\"` and `params.symbols = [...]`.\n\n### Key Behaviors\n\n- **Schema drift** (`mock_drift`): Detects renamed fields, invokes AI mapping.\n  High confidence \u2192 auto-recover; low confidence \u2192 quarantine.\n- **Validation gate**: `pass`/`warning` \u2192 write to DB; `blocked` \u2192 quarantine.\n- **Market guard**: If `skip_if_market_closed=true` and the market is closed,\n  the run is skipped with status `skipped` and zero side effects.\n  Use `force_run=true` to override.\n- **YFinance live**: Disabled by default. Requires `ALLOW_REAL_PROVIDER=true`\n  in `.env` AND `allow_real_network=true` in params.",
+        "operationId": "create_crawler_run_crawler_runs_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CrawlerRunRequest"
+              },
+              "examples": {
+                "normal_mock_price": {
+                  "summary": "Normal pipeline (mock)",
+                  "description": "Fetch mock OHLCV data for a single symbol with validation pass.",
+                  "value": {
+                    "source_name": "mock_price",
+                    "params": {
+                      "symbol": "AAPL",
+                      "validation_scenario": "pass"
+                    }
+                  }
+                },
+                "validation_blocked": {
+                  "summary": "Validation blocked \u2192 quarantine",
+                  "description": "Data fails cross-validation and is quarantined (zero DB writes).",
+                  "value": {
+                    "source_name": "mock_price",
+                    "params": {
+                      "symbol": "AAPL",
+                      "validation_scenario": "blocked"
+                    }
+                  }
+                },
+                "schema_drift_high_confidence": {
+                  "summary": "Schema drift \u2192 AI mapping",
+                  "description": "Source has renamed fields. AI suggests mapping with high confidence.",
+                  "value": {
+                    "source_name": "mock_drift",
+                    "params": {
+                      "symbol": "AAPL",
+                      "ai_scenario": "high_confidence",
+                      "validation_scenario": "pass"
+                    }
+                  }
+                },
+                "parallel_multi_symbol": {
+                  "summary": "Parallel batch (5 symbols)",
+                  "description": "Async fetch with bounded concurrency and timing metrics.",
+                  "value": {
+                    "source_name": "mock_price",
+                    "params": {
+                      "execution_mode": "parallel",
+                      "symbols": [
+                        "AAPL",
+                        "MSFT",
+                        "NVDA",
+                        "TSLA",
+                        "META"
+                      ],
+                      "max_concurrency": 3,
+                      "validation_scenario": "pass"
+                    }
+                  }
+                },
+                "market_closed_skip": {
+                  "summary": "Market closed \u2192 skip",
+                  "description": "Non-trading day (Saturday). Pipeline skips with audit trail.",
+                  "value": {
+                    "source_name": "mock_price",
+                    "params": {
+                      "symbol": "AAPL",
+                      "market": "US",
+                      "as_of_date": "2025-01-11",
+                      "skip_if_market_closed": true
+                    }
+                  }
+                },
+                "market_closed_force_run": {
+                  "summary": "Market closed \u2192 force run override",
+                  "description": "Pipeline runs despite market being closed. Metadata records the override.",
+                  "value": {
+                    "source_name": "mock_price",
+                    "params": {
+                      "symbol": "AAPL",
+                      "market": "US",
+                      "as_of_date": "2025-01-11",
+                      "skip_if_market_closed": true,
+                      "force_run": true,
+                      "validation_scenario": "pass"
+                    }
+                  }
+                },
+                "public_csv_import": {
+                  "summary": "Public CSV import",
+                  "description": "Import OHLCV from a local CSV file through the full pipeline.",
+                  "value": {
+                    "source_name": "public_csv_price",
+                    "params": {
+                      "file_path": "sample_data/public_prices/aapl_prices.csv",
+                      "validation_scenario": "pass"
+                    }
+                  }
+                },
+                "yfinance_live_disabled": {
+                  "summary": "YFinance live (disabled by default)",
+                  "description": "Real provider is disabled unless ALLOW_REAL_PROVIDER=true in .env and allow_real_network=true in params.",
+                  "value": {
+                    "source_name": "yfinance_price",
+                    "params": {
+                      "symbols": [
+                        "AAPL"
+                      ],
+                      "start_date": "2025-01-06",
+                      "end_date": "2025-01-10",
+                      "interval": "1d",
+                      "allow_real_network": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Pipeline run completed (may be success, partial_success, or skipped).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                },
+                "examples": {
+                  "success": {
+                    "summary": "Success \u2014 records written",
+                    "value": {
+                      "status": "success",
+                      "data": {
+                        "run_id": "a1b2c3d4-0000-0000-0000-000000000001",
+                        "source_name": "mock_price",
+                        "dataset_name": "financial_prices",
+                        "run_status": "success",
+                        "records_total": 5,
+                        "records_passed": 5,
+                        "records_warned": 0,
+                        "records_failed": 0,
+                        "started_at": "2025-01-06T18:00:00+08:00",
+                        "completed_at": "2025-01-06T18:00:01+08:00"
+                      }
+                    }
+                  },
+                  "skipped_market_closed": {
+                    "summary": "Skipped \u2014 market closed",
+                    "value": {
+                      "status": "success",
+                      "data": {
+                        "run_id": "a1b2c3d4-0000-0000-0000-000000000002",
+                        "source_name": "mock_price",
+                        "dataset_name": "financial_prices",
+                        "run_status": "skipped",
+                        "records_total": 0,
+                        "records_passed": 0,
+                        "error_code": "RUN_SKIPPED_MARKET_CLOSED",
+                        "metadata": {
+                          "market": "US",
+                          "as_of_date": "2025-01-11",
+                          "market_open": false,
+                          "skip_reason": "Market closed"
+                        }
+                      }
+                    }
+                  },
+                  "validation_blocked": {
+                    "summary": "Blocked \u2014 records quarantined",
+                    "value": {
+                      "status": "success",
+                      "data": {
+                        "run_id": "a1b2c3d4-0000-0000-0000-000000000003",
+                        "source_name": "mock_price",
+                        "dataset_name": "financial_prices",
+                        "run_status": "success",
+                        "records_total": 5,
+                        "records_passed": 0,
+                        "records_warned": 0,
+                        "records_failed": 5
+                      }
+                    }
+                  },
+                  "parallel_partial_failure": {
+                    "summary": "Partial failure \u2014 some symbols failed",
+                    "value": {
+                      "status": "success",
+                      "data": {
+                        "run_id": "a1b2c3d4-0000-0000-0000-000000000004",
+                        "source_name": "mock_price",
+                        "run_status": "partial_success",
+                        "records_total": 10,
+                        "records_passed": 10,
+                        "symbols_succeeded": 4,
+                        "symbols_failed": 1,
+                        "error_code": "BATCH_PARTIAL_FAILURE",
+                        "timing": {
+                          "fetch_ms": 204,
+                          "total_ms": 250
+                        }
+                      },
+                      "meta": {
+                        "execution_mode": "parallel"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "Crawler Runs"
+        ],
+        "summary": "List Crawler Runs",
+        "description": "List crawler runs with optional filters.\n\nQuery params:\n    source_name: Filter by data source.\n    status: Filter by run status.\n    limit: Max results (default 20).\n    offset: Pagination offset.",
+        "operationId": "list_crawler_runs_crawler_runs_get",
+        "parameters": [
+          {
+            "name": "source_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Name"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/crawler-runs/{run_id}": {
+      "get": {
+        "tags": [
+          "Crawler Runs"
+        ],
+        "summary": "Get Crawler Run",
+        "description": "Get details for a single crawler run.",
+        "operationId": "get_crawler_run_crawler_runs__run_id__get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/market-data/prices": {
+      "get": {
+        "tags": [
+          "Market Data"
+        ],
+        "summary": "List Prices",
+        "description": "Query financial price data with optional filters.\n\nReturns validated OHLCV price records that have passed the pipeline.",
+        "operationId": "list_prices_market_data_prices_get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by stock symbol (e.g., AAPL)",
+              "title": "Symbol"
+            },
+            "description": "Filter by stock symbol (e.g., AAPL)"
+          },
+          {
+            "name": "start_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start date (YYYY-MM-DD)",
+              "title": "Start Date"
+            },
+            "description": "Start date (YYYY-MM-DD)"
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End date (YYYY-MM-DD)",
+              "title": "End Date"
+            },
+            "description": "End date (YYYY-MM-DD)"
+          },
+          {
+            "name": "source_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by data source",
+              "title": "Source Name"
+            },
+            "description": "Filter by data source"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "description": "Max results",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "Max results"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Pagination offset",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "Pagination offset"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai-mapping-suggestions": {
+      "get": {
+        "tags": [
+          "AI Mapping"
+        ],
+        "summary": "List Ai Mapping Suggestions",
+        "description": "List AI mapping suggestions with optional filters.\n\nQuery params:\n    status: Filter by mapping status (auto_suggested, needs_review, etc.).\n    source_name: Filter by data source.\n    run_id: Filter by crawler run ID.\n    limit: Max results (default 20).\n    offset: Pagination offset.",
+        "operationId": "list_ai_mapping_suggestions_ai_mapping_suggestions_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "source_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Name"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai-mapping-suggestions/{suggestion_id}": {
+      "get": {
+        "tags": [
+          "AI Mapping"
+        ],
+        "summary": "Get Ai Mapping Suggestion",
+        "description": "Get details for a single AI mapping suggestion.",
+        "operationId": "get_ai_mapping_suggestion_ai_mapping_suggestions__suggestion_id__get",
+        "parameters": [
+          {
+            "name": "suggestion_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Suggestion Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "AI Mapping"
+        ],
+        "summary": "Update Ai Mapping Suggestion",
+        "description": "Approve or reject an AI mapping suggestion.\n\nOnly status updates are supported in Milestone 3.\nApproved mappings do NOT trigger replay or DB write \u2014 that happens in Milestone 5.\n\nRequest body:\n    action: \"approve\" or \"reject\"",
+        "operationId": "update_ai_mapping_suggestion_ai_mapping_suggestions__suggestion_id__patch",
+        "parameters": [
+          {
+            "name": "suggestion_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Suggestion Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MappingActionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/validation-reports": {
+      "get": {
+        "tags": [
+          "Validation"
+        ],
+        "summary": "List Validation Reports",
+        "description": "List validation reports with optional filters.\n\nQuery params:\n    run_id: Filter by crawler run ID.\n    status: Filter by overall validation status.\n    provider_name: Filter by validation provider.\n    limit: Max results (default 20).\n    offset: Pagination offset.",
+        "operationId": "list_validation_reports_validation_reports_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "provider_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Provider Name"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/validation-reports/{report_id}": {
+      "get": {
+        "tags": [
+          "Validation"
+        ],
+        "summary": "Get Validation Report",
+        "description": "Get details for a single validation report.",
+        "operationId": "get_validation_report_validation_reports__report_id__get",
+        "parameters": [
+          {
+            "name": "report_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Report Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/quarantine-records": {
+      "get": {
+        "tags": [
+          "Quarantine"
+        ],
+        "summary": "List Quarantine Records",
+        "description": "List quarantine records with optional filters.\n\nQuery params:\n    run_id: Filter by crawler run ID.\n    status: Filter by quarantine status.\n    source_name: Filter by data source.\n    error_code: Filter by error code.\n    limit: Max results (default 20).\n    offset: Pagination offset.",
+        "operationId": "list_quarantine_records_quarantine_records_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "source_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Name"
+            }
+          },
+          {
+            "name": "error_code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Error Code"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/quarantine-records/{record_id}": {
+      "get": {
+        "tags": [
+          "Quarantine"
+        ],
+        "summary": "Get Quarantine Record",
+        "description": "Get details for a single quarantine record.",
+        "operationId": "get_quarantine_record_quarantine_records__record_id__get",
+        "parameters": [
+          {
+            "name": "record_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Record Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Quarantine"
+        ],
+        "summary": "Update Quarantine Record",
+        "description": "Approve or reject a quarantine record.\n\nMilestone 4: only updates status. Does NOT trigger replay (Milestone 5).\n\nRequest body:\n    action: \"approve\" or \"reject\"",
+        "operationId": "update_quarantine_record_quarantine_records__record_id__patch",
+        "parameters": [
+          {
+            "name": "record_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Record Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuarantineActionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/replay-jobs": {
+      "post": {
+        "tags": [
+          "Replay"
+        ],
+        "summary": "Create Replay Job",
+        "description": "Create and execute a replay job synchronously.\n\nReplays a failed or quarantined pipeline run with optional config overrides.\n\nRequest body:\n    original_run_id: UUID of the original crawler run to replay.\n    replay_type: 'full' (re-read raw JSONL) or 'quarantine_only' (re-process approved quarantine records).\n    config_override: Optional overrides (validation_scenario, ai_scenario).",
+        "operationId": "create_replay_job_replay_jobs_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplayJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "Replay"
+        ],
+        "summary": "List Replay Jobs",
+        "description": "List replay jobs with optional filters.\n\nQuery params:\n    status: Filter by replay job status.\n    original_run_id: Filter by original crawler run ID.\n    limit: Max results (default 20).\n    offset: Pagination offset.",
+        "operationId": "list_replay_jobs_replay_jobs_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "original_run_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Original Run Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/replay-jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "Replay"
+        ],
+        "summary": "Get Replay Job",
+        "description": "Get details for a single replay job.",
+        "operationId": "get_replay_job_replay_jobs__job_id__get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": "success"
+          },
+          "data": {
+            "title": "Data"
+          },
+          "meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meta"
+          }
+        },
+        "type": "object",
+        "title": "ApiResponse",
+        "description": "Standard API response wrapper."
+      },
+      "CrawlerRunRequest": {
+        "properties": {
+          "source_name": {
+            "type": "string",
+            "title": "Source Name",
+            "description": "Data source to crawl. Available sources: `mock_price`, `mock_drift`, `public_csv_price`, `yfinance_price`.",
+            "examples": [
+              "mock_price",
+              "mock_drift",
+              "public_csv_price",
+              "yfinance_price"
+            ]
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Params",
+            "description": "Provider-specific parameters. Common keys: `symbol` (single), `symbols` (batch), `validation_scenario` (pass/warning/blocked), `execution_mode` (sync/parallel), `max_concurrency`, `market`, `as_of_date`, `skip_if_market_closed`, `force_run`, `file_path` (CSV), `allow_real_network` (yfinance)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_name"
+        ],
+        "title": "CrawlerRunRequest",
+        "description": "Request body for POST /crawler-runs.",
+        "examples": [
+          {
+            "description": "Fetch mock OHLCV data for a single symbol with validation pass.",
+            "summary": "Normal pipeline (mock)",
+            "value": {
+              "params": {
+                "symbol": "AAPL",
+                "validation_scenario": "pass"
+              },
+              "source_name": "mock_price"
+            }
+          },
+          {
+            "description": "Data fails cross-validation and is quarantined (zero DB writes).",
+            "summary": "Validation blocked \u2192 quarantine",
+            "value": {
+              "params": {
+                "symbol": "AAPL",
+                "validation_scenario": "blocked"
+              },
+              "source_name": "mock_price"
+            }
+          },
+          {
+            "description": "Source has renamed fields. AI suggests mapping with high confidence.",
+            "summary": "Schema drift \u2192 AI mapping",
+            "value": {
+              "params": {
+                "ai_scenario": "high_confidence",
+                "symbol": "AAPL",
+                "validation_scenario": "pass"
+              },
+              "source_name": "mock_drift"
+            }
+          },
+          {
+            "description": "Async fetch with bounded concurrency and timing metrics.",
+            "summary": "Parallel batch (5 symbols)",
+            "value": {
+              "params": {
+                "execution_mode": "parallel",
+                "max_concurrency": 3,
+                "symbols": [
+                  "AAPL",
+                  "MSFT",
+                  "NVDA",
+                  "TSLA",
+                  "META"
+                ],
+                "validation_scenario": "pass"
+              },
+              "source_name": "mock_price"
+            }
+          },
+          {
+            "description": "Non-trading day (Saturday). Pipeline skips with audit trail.",
+            "summary": "Market closed \u2192 skip",
+            "value": {
+              "params": {
+                "as_of_date": "2025-01-11",
+                "market": "US",
+                "skip_if_market_closed": true,
+                "symbol": "AAPL"
+              },
+              "source_name": "mock_price"
+            }
+          },
+          {
+            "description": "Pipeline runs despite market being closed. Metadata records the override.",
+            "summary": "Market closed \u2192 force run override",
+            "value": {
+              "params": {
+                "as_of_date": "2025-01-11",
+                "force_run": true,
+                "market": "US",
+                "skip_if_market_closed": true,
+                "symbol": "AAPL",
+                "validation_scenario": "pass"
+              },
+              "source_name": "mock_price"
+            }
+          },
+          {
+            "description": "Import OHLCV from a local CSV file through the full pipeline.",
+            "summary": "Public CSV import",
+            "value": {
+              "params": {
+                "file_path": "sample_data/public_prices/aapl_prices.csv",
+                "validation_scenario": "pass"
+              },
+              "source_name": "public_csv_price"
+            }
+          },
+          {
+            "description": "Real provider is disabled unless ALLOW_REAL_PROVIDER=true in .env and allow_real_network=true in params.",
+            "summary": "YFinance live (disabled by default)",
+            "value": {
+              "params": {
+                "allow_real_network": false,
+                "end_date": "2025-01-10",
+                "interval": "1d",
+                "start_date": "2025-01-06",
+                "symbols": [
+                  "AAPL"
+                ]
+              },
+              "source_name": "yfinance_price"
+            }
+          }
+        ]
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "MappingActionRequest": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "title": "Action"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "title": "MappingActionRequest",
+        "description": "Request body for PATCH approve/reject."
+      },
+      "QuarantineActionRequest": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "title": "Action"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "title": "QuarantineActionRequest",
+        "description": "Request body for PATCH approve/reject."
+      },
+      "ReplayJobRequest": {
+        "properties": {
+          "original_run_id": {
+            "type": "string",
+            "title": "Original Run Id"
+          },
+          "replay_type": {
+            "type": "string",
+            "title": "Replay Type",
+            "default": "full"
+          },
+          "config_override": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Override"
+          }
+        },
+        "type": "object",
+        "required": [
+          "original_run_id"
+        ],
+        "title": "ReplayJobRequest",
+        "description": "Request body for creating a replay job."
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  }
+}
